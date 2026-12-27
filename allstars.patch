@@ -1,0 +1,154 @@
+--- a/headless/main.cpp
++++ b/headless/main.cpp
+@@ -7,6 +7,9 @@
+ #include <algorithm>
+ #include <exception>
+ #include "assets_dir.h"
++#ifdef PS5_NATIVE
++#include "allstars_switch.h"
++#endif
+ #include "forwarded_launch.h"
+ #include "gpu_failure.h"
+ #include "guest_fault.h"
+@@ -422,6 +425,7 @@
+         }
+         // A game that faulted early in its boot is restarted (at most four times per launch).
+         std::string relaunch_game;
++        AllStars::Route pending_route;
+         unsigned guest_fault_retries = 0;
+ #ifdef EDEN_DEV_VULKAN
+         std::string recovery_mode;
+@@ -490,6 +494,7 @@
+         }
+         const bool automatic_launch = autoboot_pending;
+ #endif
++        auto current_route = std::exchange(pending_route, AllStars::Route{});
+         if (!relaunch_game.empty()) {
+             selected_game = std::exchange(relaunch_game, {});
+         } else if (!forwarded_game.empty()) {
+@@ -1207,10 +1212,18 @@
+                     bool captured = false;
+                     bool return_to_menu = false;
+                     bool room_lost = false;
++#ifdef PS5_NATIVE
++                    bool requested = false;
++                    AllStars::Route target;
++#endif
+                     std::exception_ptr failure;
+                     std::string guest_fault;
+                 };
+                 auto completion = std::make_shared<Completion>();
++#ifdef PS5_NATIVE
++                if (game_title == AllStars::title)
++                    AllStars::install(system, completion, current_route);
++#endif
+                 system.RegisterExitCallback([completion] {
+                     std::lock_guard lock(completion->mutex);
+                     completion->exited = true;
+@@ -1219,6 +1232,9 @@
+                 SCOPE_EXIT {
+                     if (system.IsPoweredOn()) system.ShutdownMainProcess();
+                     system.RegisterExitCallback({});
++#ifdef PS5_NATIVE
++                    if (game_title == AllStars::title) system.RegisterExecuteProgramCallback({});
++#endif
+                 };
+                 // Like Eden's Qt/Android frontends, reset shutdown state for each load.
+                 system.SetShuttingDown(false);
+@@ -1249,6 +1265,11 @@
+                     .applet_id = Service::AM::AppletId::Application,
+                 };
+ #ifdef PS5_NATIVE
++                if (game_title == AllStars::title) {
++                    current_route.prepare(params, system);
++                    LOG_INFO(Frontend, "ALLSTARS_LOAD index={} previous={} hops={}",
++                             current_route.index, current_route.previous, current_route.hops);
++                }
+                 // While a game loads nothing else reads the controller, so Touchpad + L1 did nothing
+                 // until the game ran: a load that hung could only be left by closing ProsperoEden.
+                 // Now it is heard here too. The stop limit starts at the press (stop_limit.h): a
+@@ -1598,6 +1619,9 @@
+                         1000u * (cpu_pressure ? 180u : game ? 600u : devices ? 20u : 5u);
+                     if (shutdown_sweep) LOG_INFO(Frontend, "EDEN_SHUTDOWN_DELAY_MS {}", wait_ms);
+                     const auto completed = [&] {
++#ifdef PS5_NATIVE
++                        if (completion->requested) return true;
++#endif
+                         return completion->failure || completion->exited || completion->captured ||
+                             completion->return_to_menu || !completion->guest_fault.empty();
+                     };
+@@ -1754,6 +1778,7 @@
+                     if (game && session_seconds < 60 && guest_fault_retries < 4) {
+                         ++guest_fault_retries;
+                         relaunch_game = selected_game;
++                        pending_route = current_route;
+                         return_to_menu = true;
+                         LOG_WARNING(Frontend, "EDEN_GUEST_FAULT_RETRY {} after {:.1f} s: {}", guest_fault_retries,
+                                     session_seconds, completion->guest_fault);
+@@ -1780,6 +1805,20 @@
+                 }
+ #endif
+ #endif
++#ifdef PS5_NATIVE
++                // Explicit menu return and faults take precedence over a program change.
++                if (game_title == AllStars::title && completion->requested &&
++                    !return_to_menu && !completion->return_to_menu &&
++                    !completion->failure && completion->guest_fault.empty()) {
++                    if (completion->target.previous < 0)
++                        throw std::runtime_error("All-Stars: invalid, repeated or excessive program switch");
++                    LOG_INFO(Frontend, "ALLSTARS_SWITCH {} -> {}", current_route.index,
++                             completion->target.index);
++                    relaunch_game = selected_game;
++                    pending_route = std::move(completion->target);
++                    return_to_menu = true;
++                }
++#endif
+                 if (game) LOG_INFO(Frontend, "EDEN_GAME_SESSION_END {}", cycle + 1);
+             }
+         }
+--- /dev/null
++++ b/headless/allstars_switch.h
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <cstddef>
++#include <mutex>
++#include <cstdint>
++#include <vector>
++#include <utility>
++namespace AllStars {
++constexpr std::uint64_t title = 0x010049900F546000ULL;
++using Channel = std::vector<std::vector<std::uint8_t>>;
++struct Route {
++    int index = 0;
++    int previous = -1;
++    unsigned hops = 0;
++    Channel channel{};
++    bool accepts(std::size_t next) const {
++        return next <= 3 && next != static_cast<std::size_t>(index) && hops < 16;
++    }
++    template<class Params, class System>
++    void prepare(Params& params, System& system) const {
++        if (previous < 0) return;
++        params.launch_type = decltype(params.launch_type)::ApplicationInitiated;
++        params.program_index = index;
++        params.previous_program_index = previous;
++        system.GetUserChannel() = channel;
++    }
++};
++template<class System, class Ptr>
++void install(System& system, const Ptr& completion, const Route& current) {
++    // Capture data on the requesting thread. Only the main loop tears down the core.
++    system.RegisterExecuteProgramCallback(
++        [&system, completion, from=current.index, hops=current.hops](std::size_t next) {
++            std::lock_guard lock(completion->mutex);
++            if (completion->requested || completion->return_to_menu || completion->exited) return;
++            completion->requested = true;
++            if (Route{from, -1, hops, {}}.accepts(next)) {
++                completion->target = Route{static_cast<int>(next), from, hops + 1,
++                                           system.GetUserChannel()};
++            }
++            completion->wake.notify_one();
++        });
++}
++}
