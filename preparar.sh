@@ -14,6 +14,38 @@ if [[ ! -f headless/allstars_switch.h ]]; then
   patch -p1 < ../allstars.patch
 fi
 sha256sum -c ../modificados.sha256
+# Spyro Reignited Trilogy (010077B00E046000): retry only the pre-publish PCM guard.
+python3 - <<'PYSPYRO'
+from pathlib import Path
+p = Path('headless/audio.cpp')
+src = p.read_text()
+marker = '// Spyro PCM retry'
+if marker not in src:
+    lock = 'std::scoped_lock lock(mutex); // Publish PCM'
+    call = '    SinkStream::AppendBuffer(buffer, samples);'
+    assert src.count(lock) == src.count(call) == 1
+    assert 'Audio PCM queue capacity exceeded' in Path('headless/CMakeLists.txt').read_text()
+    src = '#include <chrono>\n#include <string_view>\n' + src.replace(lock, 'std::unique_lock lock(mutex); // Publish PCM')
+    src = src.replace(call, '''    // Spyro PCM retry. The pinned sink throws before publishing PCM or its descriptor.
+    if (session_title.load() != 0x010077B00E046000ULL) {
+        SinkStream::AppendBuffer(buffer, samples);
+        return;
+    }
+    for (unsigned attempt = 0; ; ++attempt) {
+        try {
+            SinkStream::AppendBuffer(buffer, samples);
+            return;
+        } catch (const std::overflow_error& e) {
+            if (std::string_view(e.what()) != "Audio PCM queue capacity exceeded") throw;
+            // Do not block shutdown or a paused stream. Drop only the unqueued block.
+            if (attempt >= 4 || IsPaused()) return;
+        }
+        // Release the producer mutex so AudioOut can consume a 256-frame block.
+        wake.wait_for(lock, std::chrono::milliseconds(6));
+        if (failed || handle < 0 || IsPaused()) return;
+    }''')
+    p.write_text(src)
+PYSPYRO
 g++ -std=c++20 -Wall -Wextra -Werror -pthread -Iheadless ../prueba.cpp -o ../prueba
 ../prueba
 if [[ ${1:-} == compilar ]]; then
