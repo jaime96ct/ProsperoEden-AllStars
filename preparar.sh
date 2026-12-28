@@ -2058,5 +2058,28 @@ TZDATA
   test -d "$TZDATA_EDEN/zoneinfo"
   sed -i '/^cmake -S /s|^cmake |cmake -DYUZU_TZDB_PATH="$TZDATA_EDEN" |' tools/build-headless-native.sh
   grep -q DYUZU_TZDB_PATH tools/build-headless-native.sh
+  # Supply the pinned archive before the boilerplate's setup runs.
+  python3 - <<'PYZLIB'
+from pathlib import Path
+p = Path('tools/deps.py')
+s = p.read_text()
+needle = "        subprocess.run(item['setup'], cwd=path, check=True)"
+if '# pinned zlib mirror' not in s:
+    assert s.count(needle) == 1
+    p.write_text(s.replace(needle, """        # pinned zlib mirror
+        if path.name == 'ps5-native-app-boilerplate':
+            import hashlib
+            z = path / '.deps/native/zlib/zlib-1.3.2.tar.gz'
+            z.parent.mkdir(parents=True, exist_ok=True)
+            for base in ('https://github.com/madler/zlib/releases/download/v1.3.2/', 'https://www.zlib.net/', 'https://zlib.net/fossils/', 'https://sources.buildroot.net/zlib/'):
+                data = subprocess.run(['curl','-fsSL','--max-time','60',base+z.name],stdout=subprocess.PIPE)
+                if data.returncode == 0 and hashlib.sha256(data.stdout).hexdigest() == 'bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16':
+                    z.write_bytes(data.stdout)
+                    print('Verified zlib from',base,flush=True)
+                    break
+            else:
+                raise RuntimeError('No verified zlib mirror')
+""" + needle))
+PYZLIB
   make release
 fi
